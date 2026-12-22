@@ -3,6 +3,8 @@ package com.tango.app.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.provider.Settings as AndroidSettings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,12 +25,15 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +47,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tango.app.data.GlossMode
 import com.tango.app.tts.Speaker
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -52,8 +60,28 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit, onOpenLicense: () -> U
     val context = LocalContext.current
     var confirmReset by remember { mutableStateOf(false) }
     var rate by remember(s.speechRate) { mutableFloatStateOf(s.speechRate) }
+    val transferBusy by vm.transferBusy.collectAsStateWithLifecycle()
+    val pendingImport by vm.pendingImport.collectAsStateWithLifecycle()
+    val transferMessage by vm.transferMessage.collectAsStateWithLifecycle()
+    val learnedCount by vm.learnedRecordCount.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> if (uri != null) vm.exportLearned(uri) }
+    // Any type: some file pickers and cloud drives do not report .json files as application/json.
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) vm.readImportFile(uri) }
+
+    LaunchedEffect(transferMessage) {
+        val message = transferMessage ?: return@LaunchedEffect
+        vm.clearTransferMessage()
+        snackbar.showSnackbar(message)
+    }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text("設定") },
@@ -147,6 +175,21 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit, onOpenLicense: () -> U
 
             SectionTitle("学習記録")
             ListItem(
+                headlineContent = { Text("学習記録を書き出す") },
+                supportingContent = { Text("理解済みの単語（${learnedCount}語）をファイルに保存します。保存先に Google ドライブなども選べます") },
+                modifier = Modifier.clickable(enabled = !transferBusy) {
+                    val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                    exportLauncher.launch("tango-learned-$date.json")
+                },
+            )
+            ListItem(
+                headlineContent = { Text("学習記録を読み込む") },
+                supportingContent = { Text("書き出したファイルから理解済みの単語を取り込みます") },
+                modifier = Modifier.clickable(enabled = !transferBusy) {
+                    importLauncher.launch(arrayOf("*/*"))
+                },
+            )
+            ListItem(
                 headlineContent = { Text("学習記録をリセット", color = MaterialTheme.colorScheme.error) },
                 supportingContent = { Text("理解済みのチェックをすべて外します") },
                 modifier = Modifier.clickable { confirmReset = true },
@@ -173,6 +216,38 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit, onOpenLicense: () -> U
                 }
             },
             dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("キャンセル") } },
+        )
+    }
+
+    pendingImport?.let { plan ->
+        val exported = if (plan.exportedAt > 0) {
+            SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.JAPAN).format(Date(plan.exportedAt))
+        } else {
+            "不明"
+        }
+        AlertDialog(
+            onDismissRequest = { vm.cancelImport() },
+            title = { Text("学習記録を読み込みますか？") },
+            text = {
+                Column {
+                    Text("ファイルの理解済み: ${plan.records.size}語（書き出し: $exported）")
+                    if (plan.skipped > 0) Text("単語帳にない${plan.skipped}語は読み込みません")
+                    Text(
+                        "\n統合：今の記録に追加します。\n置き換え：今の記録（${learnedCount}語）を消して、ファイルの内容にします。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { vm.confirmImport(replace = true) }) {
+                        Text("置き換え", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { vm.confirmImport(replace = false) }) { Text("統合") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { vm.cancelImport() }) { Text("キャンセル") } },
         )
     }
 }

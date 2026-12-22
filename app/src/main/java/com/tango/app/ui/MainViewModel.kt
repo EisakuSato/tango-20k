@@ -1,12 +1,16 @@
 package com.tango.app.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.compose.ui.state.ToggleableState
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.tango.app.TangoApp
+import com.tango.app.data.BackupFormatException
 import com.tango.app.data.GlossMode
 import com.tango.app.data.HideMode
+import com.tango.app.data.ImportPlan
+import com.tango.app.data.ProgressBackup
 import com.tango.app.data.Settings
 import com.tango.app.data.Word
 import com.tango.app.tts.Speaker
@@ -21,6 +25,8 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
 
 enum class Filter(val label: String) {
     ALL("全単語"),
@@ -231,7 +237,111 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         repo.clearLearned()
     }
 
+    /** All learned words, including ones the list hides (e.g. vulgar words). */
+    val learnedRecordCount: StateFlow<Int> = repo.learned.map { it.size }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    /** True while a learning-record file is being read or written. */
+    private val _transferBusy = MutableStateFlow(false)
+    val transferBusy: StateFlow<Boolean> = _transferBusy
+
+    /** A file that has been read and checked, waiting for the user to choose merge or replace. */
+    private val _pendingImport = MutableStateFlow<ImportPlan?>(null)
+    val pendingImport: StateFlow<ImportPlan?> = _pendingImport
+
+    /** A one-off message about the last export or import. */
+    private val _transferMessage = MutableStateFlow<String?>(null)
+    val transferMessage: StateFlow<String?> = _transferMessage
+
+    fun clearTransferMessage() {
+        _transferMessage.value = null
+    }
+
+    private fun transfer(block: suspend () -> Unit) {
+        if (_transferBusy.value) return
+        _transferBusy.value = true
+        viewModelScope.launch {
+            try {
+                block()
+            } finally {
+                _transferBusy.value = false
+            }
+        }
+    }
+
+    fun exportLearned(uri: Uri) = transfer {
+        val resolver = getApplication<Application>().contentResolver
+        _transferMessage.value = try {
+            val (text, count) = repo.exportLearned()
+            withContext(Dispatchers.IO) {
+                resolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray()) }
+                    ?: throw IOException("cannot open $uri")
+            }
+            "${count}語の学習記録を書き出しました"
+        } catch (e: IOException) {
+            "書き出せませんでした（${e.message}）"
+        } catch (e: SecurityException) {
+            "書き出せませんでした（${e.message}）"
+        }
+    }
+
+    fun readImportFile(uri: Uri) = transfer {
+        val resolver = getApplication<Application>().contentResolver
+        try {
+            val text = withContext(Dispatchers.IO) {
+                resolver.openInputStream(uri)?.use { input ->
+                    val bytes = input.readNBytesCompat(MAX_IMPORT_BYTES + 1)
+                    if (bytes.size > MAX_IMPORT_BYTES) throw BackupFormatException("ファイルが大きすぎます")
+                    bytes.toString(Charsets.UTF_8)
+                } ?: throw IOException("cannot open $uri")
+            }
+            val file = withContext(Dispatchers.Default) { ProgressBackup.decode(text) }
+            _pendingImport.value = repo.checkImport(file)
+        } catch (e: BackupFormatException) {
+            _transferMessage.value = "読み込めませんでした：${e.message}"
+        } catch (e: IOException) {
+            _transferMessage.value = "読み込めませんでした（${e.message}）"
+        } catch (e: SecurityException) {
+            _transferMessage.value = "読み込めませんでした（${e.message}）"
+        }
+    }
+
+    fun cancelImport() {
+        _pendingImport.value = null
+    }
+
+    fun confirmImport(replace: Boolean) {
+        val plan = _pendingImport.value ?: return
+        _pendingImport.value = null
+        transfer {
+            keepVisible.value = emptySet()
+            val added = repo.importLearned(plan, replace)
+            val head = if (replace) {
+                "学習記録を置き換えました（${plan.records.size}語）"
+            } else {
+                "学習記録を統合しました（新たに${added}語）"
+            }
+            val tail = if (plan.skipped > 0) "。単語帳にない${plan.skipped}語は読み込んでいません" else ""
+            _transferMessage.value = head + tail
+        }
+    }
+
     override fun onCleared() {
         speaker.shutdown()
     }
+}
+
+/** Learning-record files are well under 1 MB; refuse anything far larger. */
+private const val MAX_IMPORT_BYTES = 10 * 1024 * 1024
+
+/** InputStream.readNBytes needs API 33; minSdk is 26. */
+private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(64 * 1024)
+    while (out.size() < limit) {
+        val n = read(buf, 0, minOf(buf.size, limit - out.size()))
+        if (n < 0) break
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
 }

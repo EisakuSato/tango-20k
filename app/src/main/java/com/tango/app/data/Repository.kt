@@ -47,4 +47,39 @@ class Repository(context: Context) {
         _learned.value = emptySet()
         scope.launch { progress.clear() }
     }
+
+    /** The learning records as file text, and how many. Runs after any pending writes. */
+    suspend fun exportLearned(now: Long = System.currentTimeMillis()): Pair<String, Int> =
+        withContext(writeDispatcher) {
+            val records = progress.loadRecords()
+            ProgressBackup.encode(records, now) to records.size
+        }
+
+    /** Splits a file's records into words in the word list and words that are not. */
+    suspend fun checkImport(file: ProgressBackupFile): ImportPlan {
+        val known = load().mapTo(HashSet()) { it.lemma }
+        val (usable, unknown) = file.records.partition { it.lemma in known }
+        return ImportPlan(file.exportedAt, usable, unknown.size)
+    }
+
+    /** Writes the records of [plan]. Returns how many words became newly learned. */
+    suspend fun importLearned(plan: ImportPlan, replace: Boolean): Int =
+        withContext(writeDispatcher) {
+            progress.importRecords(plan.records, replace)
+            val lemmas = plan.records.mapTo(HashSet()) { it.lemma }
+            var added = 0
+            _learned.update { current ->
+                added = (lemmas - current).size
+                if (replace) lemmas else current + lemmas
+            }
+            added
+        }
 }
+
+/** A file's records checked against the word list, ready to import. */
+data class ImportPlan(
+    val exportedAt: Long,
+    val records: List<LearnedRecord>,
+    /** Words in the file that the word list does not have; they are left out. */
+    val skipped: Int,
+)
